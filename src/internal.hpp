@@ -52,9 +52,11 @@ struct NativeAccess {
     return *d.impl_;
   }
 };
-struct Triangle {
-  std::array<uint32_t, 3> ids;
-};
+// Internal indices only. Caller detection IDs and catalog IDs stay full size.
+constexpr size_t max_catalog_stars = 10000;
+constexpr size_t max_detections = 128;
+static_assert(max_catalog_stars <= UINT16_MAX && max_detections <= UINT16_MAX);
+using Triangle = std::array<uint16_t, 3>;
 struct Engine::Impl {
   Catalog catalog;
   AstrometryData data;

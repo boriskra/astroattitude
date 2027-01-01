@@ -137,8 +137,9 @@ Outcome<Catalog> Catalog::load(std::span<const std::byte> b) {
     require(low >= -pi / 2 && high <= pi / 2 && low < high,
             "Invalid coverage domain");
     auto &a = j.at("stars");
-    require(a.is_array() && a.size() >= 6 && a.size() <= 10000,
+    require(a.is_array() && a.size() >= 6 && a.size() <= max_catalog_stars,
             "Catalog count outside domain");
+    p->stars.reserve(a.size());
     std::string last;
     for (auto &s : a) {
       keys(s, {"id", "ra_rad", "dec_rad", "pm_ra_rad_per_jyear",
@@ -202,6 +203,7 @@ Outcome<AstrometryData> AstrometryData::load(std::span<const std::byte> b) {
     auto &a = j.at("leaps");
     require(a.is_array() && !a.empty() && a.size() <= 256,
             "Invalid leap count");
+    p->leaps.reserve(a.size());
     for (auto &l : a) {
       keys(l, {"effective_utc_s", "tai_minus_utc_s"});
       auto t = integer(l.at("effective_utc_s")),
@@ -217,6 +219,7 @@ Outcome<AstrometryData> AstrometryData::load(std::span<const std::byte> b) {
     auto &e = j.at("eop");
     require(e.is_array() && e.size() >= 2 && e.size() <= 20000,
             "Invalid EOP count");
+    p->eop.reserve(e.size());
     for (auto &v : e) {
       keys(v, {"utc_s", "ut1_minus_utc_s", "xp_rad", "yp_rad", "status"});
       Eop r{integer(v.at("utc_s")), number(v.at("ut1_minus_utc_s")),

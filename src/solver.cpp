@@ -1,5 +1,5 @@
 #include "internal.hpp"
-#include <queue>
+#include <bitset>
 
 namespace astroattitude {
 #ifdef AA_TEST_HOOKS
@@ -38,10 +38,10 @@ struct Budget {
 };
 struct Feature {
   std::array<double, 3> sides;
-  std::array<uint32_t, 3> ids;
+  Triangle ids;
 };
-Feature feature(std::array<uint32_t, 3> ids, const std::vector<V> &r) {
-  std::array<std::pair<double, uint32_t>, 3> a{
+Feature feature(Triangle ids, const std::vector<V> &r) {
+  std::array<std::pair<double, uint16_t>, 3> a{
       {{angle(r[ids[1]], r[ids[2]]), ids[0]},
        {angle(r[ids[0]], r[ids[2]]), ids[1]},
        {angle(r[ids[0]], r[ids[1]]), ids[2]}}};
@@ -53,9 +53,8 @@ Feature feature(std::array<uint32_t, 3> ids, const std::vector<V> &r) {
   }
   return f;
 }
-M initial_rotation(const std::array<uint32_t, 3> &a,
-                   const std::array<uint32_t, 3> &b, const std::vector<V> &obs,
-                   const std::vector<V> &refs) {
+M initial_rotation(const Triangle &a, const Triangle &b,
+                   const std::vector<V> &obs, const std::vector<V> &refs) {
   M h = M::Zero();
   for (int k = 0; k < 3; k++)
     h += refs[b[k]] * obs[a[k]].transpose();
@@ -65,16 +64,17 @@ M initial_rotation(const std::array<uint32_t, 3> &a,
       (svd.matrixU() * svd.matrixV().transpose()).determinant() < 0 ? -1 : 1;
   return svd.matrixU() * d * svd.matrixV().transpose();
 }
-std::vector<std::pair<uint32_t, uint32_t>>
-assign(const M &r, const std::vector<V> &obs, const References &refs,
-       const SpatialIndex &tree, double gate, Budget &budget,
-       const std::array<std::pair<uint32_t, uint32_t>, 3> &seed) {
-  struct Edge {
-    double residual;
-    uint32_t a, b;
-  };
-  std::vector<Edge>
-      edges; // At most 128*catalog; bound separately before inserting.
+struct Edge {
+  double residual;
+  uint32_t a, b;
+};
+using Matches = std::vector<std::pair<uint32_t, uint32_t>>;
+void assign(const M &r, const std::vector<V> &obs, const References &refs,
+            const SpatialIndex &tree, double gate, Budget &budget,
+            const std::array<std::pair<uint32_t, uint32_t>, 3> &seed,
+            std::vector<Edge> &edges, Matches &map) {
+  edges.clear();
+  map.clear();
   double chord = 2 * sin(gate / 2);
   for (uint32_t a = 0; a < obs.size(); a++) {
     V v = r * obs[a];
@@ -93,28 +93,27 @@ assign(const M &r, const std::vector<V> &obs, const References &refs,
   std::sort(edges.begin(), edges.end(), [](auto &a, auto &b) {
     return std::tie(a.residual, a.a, a.b) < std::tie(b.residual, b.a, b.b);
   });
-  std::set<uint32_t> used_a, used_b;
-  std::vector<std::pair<uint32_t, uint32_t>> map;
+  std::bitset<max_detections> used_a;
+  std::bitset<max_catalog_stars> used_b;
   for (auto [a, b] : seed) {
-    if (angle(r * obs[a], refs.rays[b]) > gate)
-      return {};
-    used_a.insert(a);
-    used_b.insert(b);
+    if (angle(r * obs[a], refs.rays[b]) > gate) {
+      map.clear();
+      return;
+    }
+    used_a.set(a);
+    used_b.set(b);
     map.emplace_back(a, b);
   }
   for (auto &e : edges)
-    if (!used_a.count(e.a) && !used_b.count(e.b)) {
-      used_a.insert(e.a);
-      used_b.insert(e.b);
+    if (!used_a.test(e.a) && !used_b.test(e.b)) {
+      used_a.set(e.a);
+      used_b.set(e.b);
       map.emplace_back(e.a, e.b);
     }
   std::sort(map.begin(), map.end());
-  return map;
 }
 M information(const M &r, const std::vector<V> &obs, const std::vector<M> &cov,
-              const References &refs,
-              const std::vector<std::pair<uint32_t, uint32_t>> &map,
-              V *gradient) {
+              const References &refs, const Matches &map, V *gradient) {
   M h = M::Zero();
   if (gradient)
     *gradient = V::Zero();
@@ -144,8 +143,7 @@ bool observable(const M &h) {
          e.eigenvalues()[0] / e.eigenvalues()[2] >= 1e-10;
 }
 M refine(M r, const std::vector<V> &obs, const std::vector<M> &cov,
-         const References &refs,
-         const std::vector<std::pair<uint32_t, uint32_t>> &map) {
+         const References &refs, const Matches &map) {
   M cross = M::Zero();
   for (auto [a, b] : map)
     cross += refs.rays[b] * obs[a].transpose();
@@ -194,15 +192,29 @@ Outcome<Engine> Engine::create(Catalog cat, AstrometryData data) {
     require(bool(cat.impl_) && bool(data.impl_), "Empty resources",
             ErrorCode::InvalidResource);
     auto p = std::make_shared<Impl>(Impl{std::move(cat), std::move(data), {}});
-    auto &s = p->catalog.impl_->stars;
+    const auto &stars = p->catalog.impl_->stars;
+    constexpr size_t neighbor_count = 16;
     std::vector<V> points;
-    for (auto &v : s)
+    points.reserve(stars.size());
+    for (auto &v : stars)
       points.push_back(v.icrs);
     SpatialIndex tree(points);
     uint64_t work = 0;
-    std::set<std::array<uint32_t, 3>> unique;
-    for (uint32_t i = 0; i < s.size(); i++) {
-      std::priority_queue<std::pair<double, uint32_t>> nearest;
+    // Each center contributes at most C(16, 2) triples. Bound the flat
+    // buffer before allocation, including room for compaction after sorting.
+    auto max_triples = [&](size_t centers) {
+      const size_t k = std::min(centers - 1, neighbor_count);
+      return centers * k * (k - 1) / 2;
+    };
+    const size_t capacity = max_triples(stars.size());
+    require(capacity * 80 + p->catalog.impl_->bytes + p->data.impl_->bytes <
+                268435456,
+            "Engine construction memory limit", ErrorCode::ResourceLimitExceeded);
+    auto &triangles = p->triangles;
+    triangles.reserve(capacity);
+    for (uint32_t i = 0; i < points.size(); i++) {
+      std::array<std::pair<double, uint32_t>, neighbor_count> nearest;
+      size_t count = 0;
       auto visit = [&](auto &&self, int n) -> void {
         if (n < 0)
           return;
@@ -211,38 +223,38 @@ Outcome<Engine> Engine::create(Catalog cat, AstrometryData data) {
         auto node = tree.nodes[n];
         double d = (points[i] - points[node.id]).squaredNorm();
         if (node.id != i) {
-          nearest.push({d, node.id});
-          if (nearest.size() > 16)
-            nearest.pop();
+          const auto candidate = std::pair{d, node.id};
+          if (count < neighbor_count || candidate < nearest.front()) {
+            if (count == neighbor_count) {
+              std::pop_heap(nearest.begin(), nearest.end());
+              --count;
+            }
+            nearest[count++] = candidate;
+            std::push_heap(nearest.begin(), nearest.begin() + count);
+          }
         }
         double delta = points[i][node.axis] - points[node.id][node.axis];
         self(self, delta < 0 ? node.left : node.right);
-        if (nearest.size() < 16 || delta * delta <= nearest.top().first)
+        if (count < neighbor_count || delta * delta <= nearest.front().first)
           self(self, delta < 0 ? node.right : node.left);
       };
       visit(visit, tree.root);
-      std::vector<uint32_t> ids;
-      while (!nearest.empty()) {
-        ids.push_back(nearest.top().second);
-        nearest.pop();
-      }
-      for (size_t a = 0; a < ids.size(); a++)
-        for (size_t b = a + 1; b < ids.size(); b++) {
+      // Heap order is immaterial since every unordered pair is used.
+      for (size_t a = 0; a < count; ++a)
+        for (size_t b = a + 1; b < count; ++b) {
           require(++work <= 20000000, "Construction work limit",
                   ErrorCode::ResourceLimitExceeded);
-          std::array<uint32_t, 3> t{i, ids[a], ids[b]};
+          Triangle t{uint16_t(i),
+                     uint16_t(nearest[a].second),
+                     uint16_t(nearest[b].second)};
           std::sort(t.begin(), t.end());
-          unique.insert(t);
-          require(unique.size() * 80 + p->catalog.impl_->bytes +
-                          p->data.impl_->bytes <
-                      268435456,
-                  "Engine construction memory limit",
-                  ErrorCode::ResourceLimitExceeded);
+          triangles.push_back(t);
         }
     }
-    p->triangles.reserve(unique.size());
-    for (auto &t : unique)
-      p->triangles.push_back({t});
+    std::sort(triangles.begin(), triangles.end());
+    triangles.erase(std::unique(triangles.begin(), triangles.end()),
+                    triangles.end());
+    triangles.shrink_to_fit();
     return Engine(p);
   } catch (const Failure &f) {
     return f.error;
@@ -262,7 +274,7 @@ Outcome<AttitudeSolution> Engine::solve(const RayObservation &o,
     validate_identity(o.identity);
     require(o.stars.size() >= 6, "Need at least six detections",
             ErrorCode::InsufficientObservations);
-    require(o.stars.size() <= 128, "Too many detections");
+    require(o.stars.size() <= max_detections, "Too many detections");
     auto a = options.acceptance;
     auto l = options.limits;
     require(a.minimum_inliers >= 6 && a.minimum_inliers <= o.stars.size() &&
@@ -282,15 +294,22 @@ Outcome<AttitudeSolution> Engine::solve(const RayObservation &o,
                 l.maximum_workspace_bytes > 0 &&
                 l.maximum_workspace_bytes <= 67108864,
             "Invalid solve limits");
-    std::vector<RayStar> stars(o.stars.begin(), o.stars.end());
-    std::sort(stars.begin(), stars.end(),
-              [](auto &a, auto &b) { return a.id < b.id; });
+    std::array<uint8_t, max_detections> order;
+    static_assert(max_detections <= UINT8_MAX);
+    const auto stars = o.stars;
+    std::iota(order.begin(), order.begin() + stars.size(), 0);
+    std::sort(order.begin(), order.begin() + stars.size(),
+              [&](auto a, auto b) { return stars[a].id < stars[b].id; });
     std::vector<V> obs;
     std::vector<M> cov;
-    bool has = stars[0].direction_covariance_rad2.has_value();
+    bool has = stars[order[0]].direction_covariance_rad2.has_value();
+    obs.reserve(stars.size());
+    if (has)
+      cov.reserve(stars.size());
     for (size_t k = 0; k < stars.size(); k++) {
-      auto &s = stars[k];
-      require(k == 0 || stars[k - 1].id != s.id, "Duplicate detection ID");
+      auto &s = stars[order[k]];
+      require(k == 0 || stars[order[k - 1]].id != s.id,
+              "Duplicate detection ID");
       V v = vec(s.direction_camera);
       require(v.allFinite() && std::abs(v.norm() - 1) <= 1e-10,
               "Invalid unit ray");
@@ -320,14 +339,23 @@ Outcome<AttitudeSolution> Engine::solve(const RayObservation &o,
     Budget budget{l, cancel};
     budget.check();
     SpatialIndex tree(refs.rays);
+    // Keep the conservative all-sky budget check, but allocate descriptors
+    // only for triangles above this observation's visibility cutoff.
+    auto visible = [&](const Triangle &t) {
+      return refs.visible[t[0]] && refs.visible[t[1]] && refs.visible[t[2]];
+    };
+    size_t count = 0, scanned = 0;
+    for (const auto &t : impl_->triangles) {
+      count += visible(t);
+      if ((++scanned & 1023) == 0)
+        budget.check();
+    }
     std::vector<Feature> index;
-    index.reserve(impl_->triangles.size());
-    size_t triangle_count = 0;
-    for (auto &t : impl_->triangles) {
-      if (refs.visible[t.ids[0]] && refs.visible[t.ids[1]] &&
-          refs.visible[t.ids[2]])
-        index.push_back(feature(t.ids, refs.rays));
-      if ((++triangle_count & 1023) == 0)
+    index.reserve(count);
+    for (const auto &t : impl_->triangles) {
+      if (visible(t))
+        index.push_back(feature(t, refs.rays));
+      if ((++scanned & 1023) == 0)
         budget.check();
     }
     // In-place 3D descriptor tree avoids scanning broad shortest-side bands.
@@ -350,17 +378,22 @@ Outcome<AttitudeSolution> Engine::solve(const RayObservation &o,
     build_features(build_features, 0, index.size(), 0);
     bool support = false, geometry = false, winner_isolated = false;
     std::optional<M> winner;
-    std::vector<std::pair<uint32_t, uint32_t>> winning;
+    // Reuse variable-size buffers across hypotheses, local to this solve.
+    std::vector<const Feature *> candidates;
+    std::vector<Edge> edges;
+    Matches winning, map, next;
+    map.reserve(obs.size());
+    next.reserve(obs.size());
     double winning_rms = 0, winning_max = 0;
-    for (uint32_t i = 0; i < obs.size(); i++)
-      for (uint32_t j = i + 1; j < obs.size(); j++)
-        for (uint32_t k = j + 1; k < obs.size(); k++) {
+    for (uint16_t i = 0; i < obs.size(); i++)
+      for (uint16_t j = i + 1; j < obs.size(); j++)
+        for (uint16_t k = j + 1; k < obs.size(); k++) {
           budget.check();
           auto f = feature({i, j, k}, obs);
           if (f.sides[0] < 1e-8)
             continue;
           double margin = 2 * a.maximum_match_error_rad + 1e-12;
-          std::vector<const Feature *> candidates;
+          candidates.clear();
           auto query_features = [&](auto &&self, size_t lo, size_t hi,
                                     int depth) -> void {
             if (lo >= hi)
@@ -429,8 +462,8 @@ Outcome<AttitudeSolution> Engine::solve(const RayObservation &o,
                   continue;
                 }
               }
-              auto map = assign(r, obs, refs, tree, a.maximum_match_error_rad,
-                                budget, seed);
+              assign(r, obs, refs, tree, a.maximum_match_error_rad, budget,
+                     seed, edges, map);
               if (map.size() < a.minimum_inliers)
                 continue;
               for (int iteration = 0; iteration < 5; iteration++) {
@@ -440,11 +473,11 @@ Outcome<AttitudeSolution> Engine::solve(const RayObservation &o,
                   break;
                 }
                 r = next_rotation;
-                auto next = assign(r, obs, refs, tree,
-                                   a.maximum_match_error_rad, budget, seed);
+                assign(r, obs, refs, tree, a.maximum_match_error_rad, budget,
+                       seed, edges, next);
                 if (next == map)
                   break;
-                map = std::move(next);
+                map.swap(next);
                 if (map.size() < a.minimum_inliers)
                   break;
               }
@@ -543,23 +576,29 @@ Outcome<AttitudeSolution> Engine::solve(const RayObservation &o,
                         : "refraction_disabled");
     if (refs.predicted)
       flags.push_back("predicted_eop");
-    std::set<uint32_t> used;
+    std::bitset<max_detections> used;
+    bool motion = false, parallax = false, radial = false;
+    result.matches.reserve(winning.size());
+    result.rejected_detections.reserve(stars.size() - winning.size());
     for (auto [x, y] : winning) {
       auto &s = impl_->catalog.impl_->stars[y];
-      result.matches.push_back({stars[x].id,
+      result.matches.push_back({stars[order[x]].id,
                                 impl_->catalog.impl_->ns + ":" + s.id,
                                 angle(r * obs[x], refs.rays[y])});
-      used.insert(x);
-      if (s.motion)
-        flags.push_back("assumed_catalog_motion");
-      if (s.parallax)
-        flags.push_back("assumed_catalog_parallax");
-      if (s.radial)
-        flags.push_back("assumed_catalog_radial_velocity");
+      used.set(x);
+      motion |= s.motion;
+      parallax |= s.parallax;
+      radial |= s.radial;
     }
+    if (motion)
+      flags.push_back("assumed_catalog_motion");
+    if (parallax)
+      flags.push_back("assumed_catalog_parallax");
+    if (radial)
+      flags.push_back("assumed_catalog_radial_velocity");
     for (uint32_t n = 0; n < stars.size(); n++)
-      if (!used.count(n))
-        result.rejected_detections.push_back(stars[n].id);
+      if (!used.test(n))
+        result.rejected_detections.push_back(stars[order[n]].id);
     std::sort(flags.begin(), flags.end());
     flags.erase(std::unique(flags.begin(), flags.end()), flags.end());
     if (has) {
@@ -606,7 +645,7 @@ Outcome<AttitudeSolution> Engine::solve(const PixelObservation &o,
             "Invalid raster");
     require(o.stars.size() >= 6, "Need six detections",
             ErrorCode::InsufficientObservations);
-    require(o.stars.size() <= 128, "Too many detections");
+    require(o.stars.size() <= max_detections, "Too many detections");
     auto m = c.model;
     for (double x : {m.fx_px, m.fy_px, m.cx_px, m.cy_px, m.k1, m.k2, m.k3, m.p1,
                      m.p2, c.valid_region.min_x, c.valid_region.min_y,
@@ -630,6 +669,7 @@ Outcome<AttitudeSolution> Engine::solve(const PixelObservation &o,
           y * a + t * (m.p1 * (r + 2 * y * y) + 2 * m.p2 * x * y));
     };
     std::vector<RayStar> rays;
+    rays.reserve(o.stars.size());
     for (auto &s : o.stars) {
       if (cancel.requested && cancel.requested->load(std::memory_order_relaxed))
         fail(ErrorCode::Cancelled, "Pixel solve cancelled");

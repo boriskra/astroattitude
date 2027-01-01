@@ -1,9 +1,12 @@
 #include "astroattitude/astroattitude.h"
 #include "internal.hpp"
+#include "astroattitude/extraction.hpp"
 #include <fstream>
 #include <iostream>
 #include <iterator>
 using namespace astroattitude;
+extern std::atomic<size_t> aa_live_bytes, aa_peak_bytes;
+extern thread_local size_t aa_allocations;
 extern thread_local long aa_fail_after;
 extern thread_local bool aa_unexpected;
 std::string read(const char *p) {
@@ -52,7 +55,10 @@ int main(int argc, char **argv) {
   };
   auto cat = std::get<Catalog>(Catalog::load(span(c)));
   auto ast = std::get<AstrometryData>(AstrometryData::load(span(d)));
+  // Measure only the typed index construction, excluding JSON parsing.
+  aa_allocations = 0;
   auto engine = std::get<Engine>(Engine::create(cat, ast));
+  const size_t create_calls = aa_allocations;
   auto request = J::parse(r);
   std::vector<RayStar> stars;
   for (auto &s : request["observation"]["stars"]) {
@@ -69,6 +75,26 @@ int main(int argc, char **argv) {
                          "clock"};
   EarthContext ctx{{0, 0, 0}, NoRefraction{}, EopPolicy::ObservedOnly};
   SolveOptions opts{{6, 1e-4, 1e-5, std::nullopt}, {50000, 2000000, 67108864}};
+  aa_allocations = 0;
+  auto solved = engine.solve(RayObservation{id, stars}, ctx, opts);
+  const size_t solve_calls = aa_allocations;
+  std::cout << "C++ allocations for synthetic engine " << create_calls
+            << ", solve " << solve_calls << '\n';
+  // Leave room for platform differences, while catching per-triangle
+  // allocations and per-hypothesis scratch on the eight-star fixture.
+  if (!std::holds_alternative<AttitudeSolution>(solved) ||
+      create_calls > 32 || solve_calls > 128)
+    return 8;
+  // Exclude the borrowed image. A single full-frame float buffer would
+  // already exceed this limit four times over.
+  std::vector<float> pixels(1024 * 1024, 100.f);
+  const auto base = aa_live_bytes.load();
+  aa_peak_bytes = base;
+  auto extracted = StarExtractor::extract(LinearImage{1024, 1024, 1024, pixels});
+  const auto peak = aa_peak_bytes.load() - base;
+  std::cout << "Extraction peak C++ bytes " << peak << '\n';
+  if (!std::holds_alternative<ExtractionResult>(extracted) || peak > 1048576)
+    return 9;
   aa_unexpected = true;
   auto result = engine.solve(RayObservation{id, stars}, ctx, opts);
   aa_unexpected = false;

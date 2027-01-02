@@ -5,6 +5,7 @@
 #include <new>
 #include <stdexcept>
 std::atomic<size_t> aa_live_bytes{0}, aa_peak_bytes{0};
+thread_local size_t aa_allocations = 0;
 thread_local long aa_fail_after = -1;
 thread_local bool aa_unexpected = false;
 namespace {
@@ -33,6 +34,7 @@ void *allocate(size_t n, size_t alignment) {
   auto *h = reinterpret_cast<Header *>(address) - 1;
   h->base = base;
   h->size = n;
+  ++aa_allocations;
   size_t live = aa_live_bytes.fetch_add(n) + n, peak = aa_peak_bytes.load();
   while (live > peak && !aa_peak_bytes.compare_exchange_weak(peak, live)) {
   }

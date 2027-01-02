@@ -46,9 +46,17 @@ double profile(const Eigen::Matrix<double, 9, 1> &q, double x, double y) {
 struct Sample {
   double x, y, value;
 };
+// The 21x21 Jacobian alone can exceed 30 KiB. Reuse the fit buffers
+// across peaks without adding that storage to the caller's thread stack.
+struct FitScratch {
+  std::vector<Sample> samples;
+  std::vector<double> edge;
+  Eigen::VectorXd residual, trial;
+  Eigen::MatrixXd jacobian;
+};
 SourceDiagnostic refine(const LinearImage &im, int x, int y, DetectionId id,
                         double noise, const ExtractionOptions &opt,
-                        Budget &budget) {
+                        Budget &budget, FitScratch &scratch) {
   SourceDiagnostic d{id, {double(x), double(y)}, "FitFailed"};
   d.local_noise_dn = noise;
   constexpr int rad = 10;
@@ -57,8 +65,13 @@ SourceDiagnostic refine(const LinearImage &im, int x, int y, DetectionId id,
     d.reason = "Border";
     return d;
   }
-  std::vector<Sample> samples;
-  std::vector<double> edge;
+  auto &samples = scratch.samples;
+  auto &edge = scratch.edge;
+  samples.clear();
+  edge.clear();
+  constexpr size_t area = (2 * rad + 1) * (2 * rad + 1);
+  samples.reserve(area);
+  edge.reserve(area);
   bool clipped = false, excluded = false;
   for (int dy = -rad; dy <= rad; ++dy)
     for (int dx = -rad; dx <= rad; ++dx) {
@@ -112,23 +125,26 @@ SourceDiagnostic refine(const LinearImage &im, int x, int y, DetectionId id,
     if (std::abs(q[3] - q[4]) < .05)
       q[3] += .05;
   }
-  auto residual = [&](const auto &a) {
+  auto residual = [&](const auto &a, Eigen::VectorXd &r) {
     budget.tick(samples.size() * 25);
-    Eigen::VectorXd r(samples.size());
+    r.resize(samples.size());
     for (size_t i = 0; i < samples.size(); ++i)
       r[i] = profile(a, samples[i].x, samples[i].y) - samples[i].value;
-    return r;
   };
-  auto r = residual(q);
+  auto &r = scratch.residual;
+  auto &trial = scratch.trial;
+  auto &j = scratch.jacobian;
+  residual(q, r);
+  j.resize(samples.size(), 9);
   double cost = r.squaredNorm(), lambda = 1e-3;
   bool converged = false;
   for (uint32_t it = 0; it < opt.maximum_fit_iterations; ++it) {
-    Eigen::MatrixXd j(samples.size(), 9);
     for (int k = 0; k < 9; ++k) {
       auto qq = q;
       double step = 1e-4 * std::max(1., std::abs(q[k]));
       qq[k] += step;
-      j.col(k) = (residual(qq) - r) / step;
+      residual(qq, trial);
+      j.col(k) = (trial - r) / step;
     }
     Eigen::Matrix<double, 9, 9> h = j.transpose() * j;
     Eigen::Matrix<double, 9, 1> scale =
@@ -148,12 +164,12 @@ SourceDiagnostic refine(const LinearImage &im, int x, int y, DetectionId id,
       lambda *= 10;
       continue;
     }
-    auto nr = residual(next);
-    double nc = nr.squaredNorm();
+    residual(next, trial);
+    double nc = trial.squaredNorm();
     if (nc <= cost) {
       double change = cost - nc;
       q = next;
-      r = nr;
+      r.swap(trial);
       cost = nc;
       lambda = std::max(1e-10, lambda / 3);
       if (delta.norm() < 1e-6 * (1 + q.norm()) || change < 1e-9 * (1 + cost)) {
@@ -244,8 +260,12 @@ Outcome<ExtractionResult> StarExtractor::extract(const LinearImage &im,
                 o.detection_sigma <= 20 && finite(o.maximum_axis_ratio) &&
                 o.maximum_axis_ratio >= 1 && o.maximum_axis_ratio <= 10,
             "Invalid extraction policy");
-    require(n * 32 + uint64_t(o.maximum_candidates) * 8192 + 1048576 <=
-                o.maximum_workspace_bytes,
+    int w = im.width, h = im.height, tw = (w + 63) / 64, th = (h + 63) / 64;
+    // Five rows of samples, validity and scores plus two column counts.
+    // Allow for tile diagnostics, candidate outputs and fixed fit scratch.
+    const uint64_t workspace = uint64_t(w) * 64 + uint64_t(tw) * th * 256 +
+                               uint64_t(o.maximum_candidates) * 8192 + 1048576;
+    require(workspace <= o.maximum_workspace_bytes,
             "Extraction memory budget", ErrorCode::ResourceLimitExceeded);
     for (int k = 0; k < 4; ++k)
       require(finite(im.black_levels[k]) && finite(im.white_levels[k]) &&
@@ -263,31 +283,35 @@ Outcome<ExtractionResult> StarExtractor::extract(const LinearImage &im,
                              .dump();
     out.policy_id = digest(
         {reinterpret_cast<const std::byte *>(policy.data()), policy.size()});
-    int w = im.width, h = im.height, tw = (w + 63) / 64, th = (h + 63) / 64;
-    std::vector<float> a(n), bg(tw * th), noise(tw * th), signal(n);
-    std::vector<uint8_t> usable(n);
+    auto sample = [&](int x, int y) {
+      double v = im.pixels[size_t(y) * im.row_stride + x];
+      return v - im.black_levels[(y & 1) * 2 + (x & 1)];
+    };
+    auto usable = [&](int x, int y) {
+      return green(im.layout, x, y) &&
+             (im.excluded.empty() || !im.excluded[size_t(y) * w + x]);
+    };
+    // Validate the entire raster, including masked and non-green pixels.
     for (int y = 0; y < h; ++y) {
       budget.tick(w);
       for (int x = 0; x < w; ++x) {
-        size_t k = size_t(y) * w + x;
-        double v = im.pixels[size_t(y) * im.row_stride + x];
-        require(finite(v), "Nonfinite pixel");
-        int p = (y & 1) * 2 + (x & 1);
-        require(finite(v - im.black_levels[p]) &&
-                    std::abs(v - im.black_levels[p]) < 1e30,
+        require(finite(im.pixels[size_t(y) * im.row_stride + x]),
+                "Nonfinite pixel");
+        double v = sample(x, y);
+        require(finite(v) && std::abs(v) < 1e30,
                 "Sample dynamic range exceeded");
-        a[k] = v - im.black_levels[p];
-        usable[k] =
-            green(im.layout, x, y) && (im.excluded.empty() || !im.excluded[k]);
       }
     }
+    std::vector<float> bg(tw * th), noise(tw * th);
+    std::vector<double> values;
+    values.reserve(64 * 64);
     for (int ty = 0; ty < th; ++ty)
       for (int tx = 0; tx < tw; ++tx) {
-        std::vector<double> values;
+        values.clear();
         for (int y = ty * 64; y < std::min(h, ty * 64 + 64); ++y)
           for (int x = tx * 64; x < std::min(w, tx * 64 + 64); ++x)
-            if (usable[size_t(y) * w + x])
-              values.push_back(a[size_t(y) * w + x]);
+            if (usable(x, y))
+              values.push_back(float(sample(x, y)));
         budget.tick(values.size() * 16);
         double b = median(values);
         for (auto &v : values)
@@ -301,35 +325,88 @@ Outcome<ExtractionResult> StarExtractor::extract(const LinearImage &im,
                                   double(std::min(h - 1, ty * 64 + 63))},
                                  "InsufficientSamples"});
       }
-    // Local multi-scale averages on native green samples. No CFA interpolation
-    // is used for fitting.
-    for (int y = 2; y < h - 2; ++y) {
+    // Both filters have radius two. Stage a sample row once, then reuse
+    // its slot only after the last score that reads it has been computed.
+    std::vector<float> a(5 * w), signal(5 * w);
+    const bool has_mask = !im.excluded.empty();
+    std::vector<uint8_t> valid(has_mask ? 5 * w : 0);
+    std::vector<uint8_t> inner(has_mask ? w : 0), outer(has_mask ? w : 0);
+    auto offset = [w](int y) { return (y % 5) * w; };
+    auto load_row = [&](int y) {
+      int row = offset(y);
+      for (int x = 0; x < w; ++x) {
+        bool use = usable(x, y);
+        if (has_mask)
+          valid[row + x] = use;
+        a[row + x] = use ? float(sample(x, y)) : 0.f;
+      }
+    };
+    auto score_row = [&]<bool masked>(int y) {
       budget.tick(uint64_t(w) * 34);
+      load_row(y + 2);
+      std::array<int, 5> rows;
+      for (int i = 0; i < 5; ++i)
+        rows[i] = offset(y - 2 + i);
+      if (masked) {
+        // Count valid samples by column once for all overlapping windows.
+        for (int x = 0; x < w; ++x) {
+          inner[x] = valid[rows[1] + x] + valid[rows[2] + x] +
+                     valid[rows[3] + x];
+          outer[x] = inner[x] + valid[rows[0] + x] + valid[rows[4] + x];
+        }
+      }
       for (int x = 2; x < w - 2; ++x) {
-        size_t k = size_t(y) * w + x;
-        if (!im.excluded.empty() && im.excluded[k])
+        if (masked && im.excluded[size_t(y) * w + x])
           continue;
         double s3 = 0, s5 = 0;
         int c3 = 0, c5 = 0;
-        for (int dy = -2; dy <= 2; ++dy)
-          for (int dx = -2; dx <= 2; ++dx) {
-            size_t q = size_t(y + dy) * w + x + dx;
-            if (!usable[q])
-              continue;
-            s5 += a[q];
-            ++c5;
-            if (std::abs(dx) <= 1 && std::abs(dy) <= 1) {
-              s3 += a[q];
-              ++c3;
+        // Preserve raster summation order. In a Bayer row the green
+        // samples are either the center and its two even neighbors, or
+        // the two odd neighbors. Exclusions already contribute zero.
+        bool mono = im.layout == SampleLayout::Mono;
+        bool center = green(im.layout, x, y);
+        for (int dy = -2; dy <= 2; ++dy) {
+          const float *p = a.data() + rows[dy + 2] + x;
+          if (mono || center == (dy % 2 == 0)) {
+            s5 += p[-2];
+            if (mono)
+              s5 += p[-1];
+            s5 += p[0];
+            if (mono)
+              s5 += p[1];
+            s5 += p[2];
+            if (std::abs(dy) <= 1) {
+              if (mono)
+                s3 += p[-1];
+              s3 += p[0];
+              if (mono)
+                s3 += p[1];
+            }
+          } else {
+            s5 += p[-1];
+            s5 += p[1];
+            if (std::abs(dy) <= 1) {
+              s3 += p[-1];
+              s3 += p[1];
             }
           }
+        }
+        if (masked) {
+          c3 = inner[x - 1] + inner[x] + inner[x + 1];
+          c5 = outer[x - 2] + outer[x - 1] + outer[x] + outer[x + 1] +
+               outer[x + 2];
+        } else {
+          // Odd squares have one extra sample of the center parity.
+          c3 = mono ? 9 : 4 + center;
+          c5 = mono ? 25 : 12 + center;
+        }
         int t = (y / 64) * tw + x / 64;
         if (c3 >= 2 && c5 >= 8)
-          signal[k] = std::max((s3 / c3 - bg[t]) * std::sqrt(double(c3)),
-                               (s5 / c5 - bg[t]) * std::sqrt(double(c5))) /
-                      noise[t];
+          signal[rows[2] + x] =
+              std::max((s3 / c3 - bg[t]) * std::sqrt(double(c3)),
+                       (s5 / c5 - bg[t]) * std::sqrt(double(c5))) / noise[t];
       }
-    }
+    };
     struct Peak {
       int x, y;
       float score;
@@ -339,10 +416,24 @@ Outcome<ExtractionResult> StarExtractor::extract(const LinearImage &im,
     // whole candidate budget.
     std::array<std::vector<Peak>, 12> cells;
     size_t per = (o.maximum_candidates + 11) / 12;
-    for (int y = 2; y < h - 2; ++y) {
+    for (int y = 0; y < 4; ++y)
+      load_row(y);
+    // Delay peak selection by two rows. Top and bottom score borders are
+    // zero, as are masked pixels and stencils with insufficient support.
+    for (int row = 2; row < h; ++row) {
+      std::fill_n(signal.data() + offset(row), w, 0.f);
+      if (row < h - 2) {
+        if (!has_mask)
+          score_row.operator()<false>(row);
+        else
+          score_row.operator()<true>(row);
+      }
+      if (row < 4)
+        continue;
+      int y = row - 2;
       budget.tick(uint64_t(w) * 26);
       for (int x = 2; x < w - 2; ++x) {
-        float s = signal[size_t(y) * w + x];
+        float s = signal[offset(y) + x];
         if (s < o.detection_sigma)
           continue;
         bool peak = true;
@@ -350,7 +441,7 @@ Outcome<ExtractionResult> StarExtractor::extract(const LinearImage &im,
           for (int dx = -2; dx <= 2; ++dx) {
             if (!dx && !dy)
               continue;
-            float v = signal[size_t(y + dy) * w + x + dx];
+            float v = signal[offset(y + dy) + x + dx];
             if (v > s || (v == s && (dy < 0 || (dy == 0 && dx < 0)))) {
               peak = false;
               break;
@@ -359,9 +450,12 @@ Outcome<ExtractionResult> StarExtractor::extract(const LinearImage &im,
         if (!peak)
           continue;
         auto &cell = cells[std::min(2, y * 3 / h) * 4 + std::min(3, x * 4 / w)];
-        cell.push_back({x, y, s});
-        std::stable_sort(cell.begin(), cell.end(),
-                         [](auto a, auto b) { return a.score > b.score; });
+        // Insert after ties to retain raster order without a sort buffer.
+        auto pos = std::upper_bound(cell.begin(), cell.end(), s,
+                                    [](float score, const Peak &p) {
+                                      return score > p.score;
+                                    });
+        cell.insert(pos, {x, y, s});
         if (cell.size() > per) {
           cell.pop_back();
           out.candidate_capacity_reached = true;
@@ -372,10 +466,13 @@ Outcome<ExtractionResult> StarExtractor::extract(const LinearImage &im,
       for (auto &cell : cells)
         if (rank < cell.size() && peaks.size() < o.maximum_candidates)
           peaks.push_back(cell[rank]);
+    FitScratch scratch;
+    out.sources.reserve(peaks.size());
+    out.stars.reserve(std::min<size_t>(peaks.size(), o.maximum_stars));
     DetectionId id = 0;
     for (auto p : peaks) {
       auto d = refine(im, p.x, p.y, ++id, noise[(p.y / 64) * tw + p.x / 64], o,
-                      budget);
+                      budget, scratch);
       if (d.reason == "Accepted") {
         bool near = false;
         for (auto &s : out.stars)

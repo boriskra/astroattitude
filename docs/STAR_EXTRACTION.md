@@ -34,9 +34,16 @@ Defaults: 16,777,216 pixels, 512 candidates, 128 returned detections, 60 fit
 iterations, 512 MiB estimated workspace, 2 billion work units. Hard limits include
 24 million pixels, 2,048 candidates, 128 accepted sources and 250 iterations.
 Input buffers can include row padding but the C boundary caps samples at 24 million.
-Budget checks precede allocation, run through image rows and optimizer evaluations,
-and poll caller cancellation. Work units bound explicit algorithmic work; they
-are not a wall-clock deadline. No hidden thread pool is used.
+The workspace estimate in bytes is 64 times the width plus 256 per 64×64
+tile (including partial tiles), 8,192 per allowed candidate and 1 MiB of
+fixed headroom. The input raster and mask remain caller-owned. Detection
+retains five rows of samples, validity and scores. Fits reuse a single
+scratch area across candidates. The smaller estimate allows some requests
+that previously exceeded the workspace budget.
+
+Budget checks precede allocation and poll caller cancellation during image
+processing and optimizer evaluations. Work units bound explicit algorithmic
+work. Execution time depends on the host. No hidden thread pool is used.
 
 Tests cover pixel-phase/CFA parity, integrated truth centroids, gradients, clipping,
 excluded pixels, trails, broad glare, blends, unsupported borders, constant fields,

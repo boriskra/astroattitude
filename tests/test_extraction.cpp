@@ -13,8 +13,48 @@ ExtractionResult run(const LinearImage &im, const ExtractionOptions &o = {}) {
     throw std::runtime_error(e->detail);
   return std::get<ExtractionResult>(v);
 }
+void check_rolling_rows() {
+  constexpr int w = 513, h = 515, stride = w + 7;
+  std::vector<float> pixels(stride * h, NAN);
+  std::vector<uint8_t> mask(w * h);
+  LinearImage image{w, h, stride, pixels, SampleLayout::RGGB};
+  image.black_levels = {20, 22, 25, 29};
+  // Each peak crosses a tile or row-buffer boundary. Padded samples stay NaN.
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      double value = 100 + image.black_levels[2 * (y % 2) + x % 2];
+      for (int cy : {12, 64, 257, h - 13}) {
+        double dx = x - 256., dy = y - cy;
+        value += 500 * std::exp(-(dx * dx + dy * dy) / 4.);
+      }
+      pixels[y * stride + x] = value;
+    }
+  ExtractionOptions options;
+  options.maximum_workspace_bytes = 6 * 1024 * 1024;
+  auto full = run(image, options);
+  check(full.stars.size() == 4, "rolling rows lost a source");
+  image.excluded = mask;
+  auto unmasked = run(image, options);
+  check(full.work_units == unmasked.work_units &&
+            full.sources.size() == unmasked.sources.size(),
+        "empty mask changed work or source count");
+  for (size_t i = 0; i < full.sources.size(); ++i) {
+    const auto &a = full.sources[i], &b = unmasked.sources[i];
+    check(a.pixel.x == b.pixel.x && a.pixel.y == b.pixel.y &&
+              a.reason == b.reason && a.amplitude == b.amplitude,
+          "empty mask changed source order or fit");
+  }
+  for (int y = 50; y <= 80; ++y)
+    std::fill_n(mask.data() + y * w, w, 1);
+  check(run(image, options).stars.size() == 3, "masked rows retained scores");
+  pixels[64 * stride + 256] = NAN;
+  check(std::get<Error>(StarExtractor::extract(image, options)).code ==
+            ErrorCode::InvalidInput,
+        "masked nonfinite sample escaped validation");
+}
 int main() {
   try {
+    check_rolling_rows();
     constexpr int w = 96, h = 96;
     std::vector<float> a(w * h);
     LinearImage im{w, h, w, a};
